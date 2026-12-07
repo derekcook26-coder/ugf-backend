@@ -3,6 +3,7 @@
 const { exactHttpsOrigin } = require("./gymmaster-member-login-route");
 const { exactMemberPortalBaseUrl } = require("./gymmaster-public-widgets");
 const {
+  FREE_WEEK_REQUIRE_DETAILS_FLAG,
   PROSPECT_CALLBACK_FLAG,
   createGymMasterProspectClient,
   createProspectCallbackHandler,
@@ -38,7 +39,11 @@ function createProspectCallbackStartup(options = {}) {
     ...common,
     status: "ready_for_separate_route_composition",
     origin,
-    handler: createProspectCallbackHandler({ client, supportClient }),
+    handler: createProspectCallbackHandler({
+      client,
+      supportClient,
+      requireFreeWeekDetails: enabled(environment[FREE_WEEK_REQUIRE_DETAILS_FLAG]),
+    }),
     externalCallsPermitted: true,
   });
 }
