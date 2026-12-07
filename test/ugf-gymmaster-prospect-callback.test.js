@@ -329,14 +329,22 @@ test("free-week details validate start day, 18+ date of birth and address", () =
 });
 
 test("free-week details are optional until the require flag is on, and never accepted for other topics", () => {
+  const blank = { startDay: "", dateOfBirth: "", addressStreet: "", addressCity: "", addressState: "", addressZip: "" };
   assert.equal(parseFreeWeekDetails({}, "free_week_trial", { now: NOW }).details, null);
+  assert.equal(parseFreeWeekDetails(blank, "free_week_trial", { now: NOW }).details, null);
+  const accepted = parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, addressState: "   " }, "free_week_trial", { now: NOW });
+  assert.equal(accepted.error, undefined);
+  assert.equal(accepted.details.address.state, "");
+  assert.equal(accepted.details.dateOfBirth, "2000-12-07");
   assert.ok(parseFreeWeekDetails({}, "free_week_trial", { requireFreeWeekDetails: true, now: NOW }).error);
+  assert.ok(parseFreeWeekDetails(blank, "free_week_trial", { requireFreeWeekDetails: true, now: NOW }).error);
   assert.ok(parseFreeWeekDetails({ startDay: "2026-12-07" }, "free_week_trial", { now: NOW }).error, "partial details are rejected");
   assert.ok(parseFreeWeekDetails({ ...FREE_WEEK_DETAILS }, "price_match", { now: NOW }).error);
   assert.equal(parseFreeWeekDetails({}, "price_match", { requireFreeWeekDetails: true, now: NOW }).details, null);
   const result = normalizeSubmissionResult({ ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS }, { requireFreeWeekDetails: true, now: NOW });
   assert.equal(result.submission.freeWeekDetails.startDay, "2026-12-07");
   assert.equal(normalizeSubmissionResult({ ...FREE_WEEK_BASE }, { now: NOW }).submission.freeWeekDetails, undefined);
+  assert.equal(normalizeSubmissionResult({ ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS }, { now: NOW }).submission.freeWeekDetails.address.zip, "57703");
 });
 
 test("free-week prospect saves DOB and address on GymMaster and puts every answer in the enquiry note", async (t) => {
@@ -394,14 +402,33 @@ test("free-week follow-up email payload carries the new answers when the contact
 });
 
 test("require flag defaults off so the form can be deployed before the website change", async (t) => {
-  const fetchImpl = async (url) => {
-    const pathname = new URL(url).pathname;
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const call = { url: new URL(url), options, text: options.body ? options.body.toString("utf8") : "" };
+    calls.push(call);
+    const pathname = call.url.pathname;
     if (pathname === "/portal/api/v2/member/exists") return { status: 200, async json() { return { result: "Member not found" }; } };
     if (pathname === "/portal/api/v1/prospect/create") return { status: 200, async json() { return { token: "private-token", memberid: 9191 }; } };
     return { status: 200, async json() { return { result: "updated" }; } };
   };
   const { app } = await application(fetchImpl);
   const running = await startApp(app); t.after(() => running.close());
-  const result = await submit(running.url, { ...FREE_WEEK_BASE });
-  assert.equal(result.response.status, 201);
+  const legacy = await submit(running.url, { ...FREE_WEEK_BASE });
+  assert.equal(legacy.response.status, 201);
+  const startDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Denver" }).format(new Date());
+  const accepted = await submit(running.url, { ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS, startDay });
+  assert.equal(accepted.response.status, 201);
+  const prospects = calls.filter((call) => call.url.pathname === "/portal/api/v1/prospect/create");
+  assert.equal(prospects.length, 2);
+  assert.equal(prospects[0].text.includes("name=\"dob\""), false);
+  assert.equal(prospects[0].text.includes("Preferred start day:"), false);
+  assert.equal(prospects[1].text.includes(`name="dob"\r\n\r\n2000-12-07\r\n`), true);
+  assert.equal(prospects[1].text.includes("name=\"addressstreet\"\r\n\r\n3064 Covington St Ste 102\r\n"), true);
+  assert.equal(prospects[1].text.includes("name=\"addresscity\"\r\n\r\nRapid City\r\n"), true);
+  assert.equal(prospects[1].text.includes("name=\"addressareacode\"\r\n\r\n57703\r\n"), true);
+  assert.match(prospects[1].text, new RegExp(`Preferred start day: ${startDay}\\nDate of birth: 2000-12-07\\nHome address: 3064 Covington St Ste 102, Rapid City, SD 57703\\n`));
+  const misnamed = await application(fetchImpl, configuration({ UGF_FREE_WEEK_REQUIRE_DETAILS: "TRUE" }));
+  const misnamedRunning = await startApp(misnamed.app); t.after(() => misnamedRunning.close());
+  const stillOptional = await submit(misnamedRunning.url, { ...FREE_WEEK_BASE });
+  assert.equal(stillOptional.response.status, 201);
 });

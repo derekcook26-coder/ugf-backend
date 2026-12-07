@@ -85,9 +85,10 @@ function normalizeCity(value) {
 }
 
 function normalizeState(value) {
-  if (value === undefined || value === "") return "";
+  if (value === undefined) return "";
   if (typeof value !== "string") return null;
   const state = value.trim().toUpperCase();
+  if (state === "") return "";
   return /^[A-Z]{2}$/.test(state) ? state : null;
 }
 
