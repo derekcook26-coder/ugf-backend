@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const { exactMemberPortalBaseUrl } = require("./gymmaster-public-widgets");
 
 const PROSPECT_CALLBACK_FLAG = "UGF_GYMMASTER_PROSPECT_CALLBACK_ENABLED";
+const FREE_WEEK_REQUIRE_DETAILS_FLAG = "UGF_FREE_WEEK_REQUIRE_DETAILS";
 const PROSPECT_PATH = "/portal/api/v1/prospect/create";
 const MEMBER_EXISTS_PATH = "/portal/api/v2/member/exists";
 const COMMUNICATION_PREFERENCE_PATH = "/portal/api/v2/member/communication/preference";
@@ -48,12 +49,102 @@ function normalizeInquiryType(value) {
   return SALES_INQUIRY_TYPES.has(value) || SUPPORT_INQUIRY_TYPES.has(value) ? value : null;
 }
 
-function inquiryNote(value, audit) {
+const FREE_WEEK_DETAIL_KEYS = Object.freeze(["startDay", "dateOfBirth", "addressStreet", "addressCity", "addressState", "addressZip"]);
+const FREE_WEEK_TIME_ZONE = "America/Denver";
+const MINIMUM_PRIMARY_AGE_YEARS = 18;
+const MAXIMUM_START_DAY_LEAD_DAYS = 90;
+const FREE_WEEK_DETAILS_ERROR = "Enter a preferred start day (today or later), your date of birth, and your home street address, city and ZIP code.";
+const FREE_WEEK_UNDER_AGE_ERROR = "A free-week trial is for members 18 or older. Members ages 14\u201317 can be added to an adult's membership; please contact UGF staff.";
+
+function denverToday(now) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: FREE_WEEK_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
+  const pick = (type) => parts.find((part) => part.type === type).value;
+  return `${pick("year")}-${pick("month")}-${pick("day")}`;
+}
+
+function parseIsoDate(value) {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return Object.freeze({ iso: value, year, month, day, time: date.getTime() });
+}
+
+function normalizeStreet(value) {
+  if (typeof value !== "string") return null;
+  const street = value.trim().replace(/\s+/g, " ");
+  return street.length >= 3 && street.length <= 120 && /^[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M} .,#'\u2019\/-]*$/u.test(street) ? street : null;
+}
+
+function normalizeCity(value) {
+  if (typeof value !== "string") return null;
+  const city = value.trim().replace(/\s+/g, " ");
+  return city.length >= 2 && city.length <= 60 && /^[\p{L}\p{M}][\p{L}\p{M} .'\u2019-]*$/u.test(city) ? city : null;
+}
+
+function normalizeState(value) {
+  if (value === undefined) return "";
+  if (typeof value !== "string") return null;
+  const state = value.trim().toUpperCase();
+  if (state === "") return "";
+  return /^[A-Z]{2}$/.test(state) ? state : null;
+}
+
+function normalizeZip(value) {
+  if (typeof value !== "string") return null;
+  const zip = value.trim();
+  return /^\d{5}(-\d{4})?$/.test(zip) ? zip : null;
+}
+
+// Returns { details } (possibly empty) or { error }. Details are accepted only for free_week_trial.
+function parseFreeWeekDetails(body, inquiryType, options = {}) {
+  const supplied = FREE_WEEK_DETAIL_KEYS.filter((key) => body[key] !== undefined && body[key] !== "");
+  if (inquiryType !== "free_week_trial") {
+    return supplied.length ? { error: FREE_WEEK_DETAILS_ERROR } : { details: null };
+  }
+  const requireDetails = options.requireFreeWeekDetails === true;
+  const required = ["startDay", "dateOfBirth", "addressStreet", "addressCity", "addressZip"];
+  if (!requireDetails && supplied.length === 0) return { details: null };
+  if (required.some((key) => body[key] === undefined || body[key] === "")) return { error: FREE_WEEK_DETAILS_ERROR };
+  const now = options.now instanceof Date ? options.now : new Date();
+  const today = parseIsoDate(denverToday(now));
+  const startDay = parseIsoDate(body.startDay);
+  const dateOfBirth = parseIsoDate(body.dateOfBirth);
+  if (!startDay || !dateOfBirth || startDay.time < today.time
+    || startDay.time > today.time + MAXIMUM_START_DAY_LEAD_DAYS * 86400000) return { error: FREE_WEEK_DETAILS_ERROR };
+  if (dateOfBirth.year < 1900 || dateOfBirth.time > today.time) return { error: FREE_WEEK_DETAILS_ERROR };
+  let cutoff = Date.UTC(today.year - MINIMUM_PRIMARY_AGE_YEARS, today.month - 1, today.day);
+  if (new Date(cutoff).getUTCMonth() !== today.month - 1) cutoff -= 86400000; // Feb 29 today: the 18th birthday of a Mar 1 baby has not arrived yet
+  if (dateOfBirth.time > cutoff) return { error: FREE_WEEK_UNDER_AGE_ERROR };
+  const street = normalizeStreet(body.addressStreet);
+  const city = normalizeCity(body.addressCity);
+  const state = normalizeState(body.addressState);
+  const zip = normalizeZip(body.addressZip);
+  if (!street || !city || state === null || !zip) return { error: FREE_WEEK_DETAILS_ERROR };
+  return {
+    details: Object.freeze({
+      startDay: startDay.iso,
+      dateOfBirth: dateOfBirth.iso,
+      address: Object.freeze({ street, city, state, zip }),
+    }),
+  };
+}
+
+function freeWeekDetailLines(details) {
+  if (!details) return "";
+  const address = details.address;
+  const cityLine = `${address.city}${address.state ? `, ${address.state}` : ""} ${address.zip}`;
+  return `\nPreferred start day: ${details.startDay}\nDate of birth: ${details.dateOfBirth}\nHome address: ${address.street}, ${cityLine}`;
+}
+
+function inquiryNote(value, audit, details) {
   let note;
   if (value === "free_week_trial") note = "Website free-week trial request (new members only). Contact information submitted with explicit consent.";
   else if (value === "price_match") note = "Website 24/7 gym price-matching inquiry. Contact information submitted with explicit consent.";
   else note = "Website callback request. Contact information submitted with explicit consent.";
-  return `${note}\nSMS consent: ${audit.smsConsent ? "yes" : "no"}, homepage form, ${audit.submittedAt}, IP ${audit.ipAddress}, checkbox wording version ${SMS_CHECKBOX_WORDING_VERSION}.`;
+  return `${note}${freeWeekDetailLines(details)}\nSMS consent: ${audit.smsConsent ? "yes" : "no"}, homepage form, ${audit.submittedAt}, IP ${audit.ipAddress}, checkbox wording version ${SMS_CHECKBOX_WORDING_VERSION}.`;
 }
 
 function inquiryLabel(value) {
@@ -68,11 +159,12 @@ function inquiryLabel(value) {
   })[value];
 }
 
-function normalizeSubmission(body) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
-  const allowed = new Set(["firstName", "lastName", "email", "phone", "location", "inquiryType", "consent", "smsConsent", "website"]);
+function normalizeSubmissionResult(body, options = {}) {
+  const invalid = Object.freeze({ error: "Enter a valid name, email, phone number, location, and consent." });
+  if (!body || typeof body !== "object" || Array.isArray(body)) return invalid;
+  const allowed = new Set(["firstName", "lastName", "email", "phone", "location", "inquiryType", "consent", "smsConsent", "website", ...FREE_WEEK_DETAIL_KEYS]);
   if (Object.keys(body).some((key) => !allowed.has(key)) || body.consent !== true
-    || (body.website !== undefined && body.website !== "")) return null;
+    || (body.website !== undefined && body.website !== "")) return invalid;
   const submission = {
     firstName: normalizeName(body.firstName),
     lastName: normalizeName(body.lastName),
@@ -82,7 +174,15 @@ function normalizeSubmission(body) {
     inquiryType: normalizeInquiryType(body.inquiryType),
     smsConsent: body.smsConsent === true,
   };
-  return Object.entries(submission).some(([key, value]) => key !== "smsConsent" && !value) ? null : Object.freeze(submission);
+  if (Object.entries(submission).some(([key, value]) => key !== "smsConsent" && !value)) return invalid;
+  const parsed = parseFreeWeekDetails(body, submission.inquiryType, options);
+  if (parsed.error) return Object.freeze({ error: parsed.error });
+  return Object.freeze({ submission: Object.freeze(parsed.details ? { ...submission, freeWeekDetails: parsed.details } : submission) });
+}
+
+function normalizeSubmission(body, options = {}) {
+  const result = normalizeSubmissionResult(body, options);
+  return result.submission || null;
 }
 
 function normalizeIpAddress(value) {
@@ -185,13 +285,20 @@ function createGymMasterProspectClient(options = {}) {
       }
     },
     async create(submission, audit) {
+      const details = submission.freeWeekDetails;
       const result = await postMultipart(PROSPECT_PATH, {
         firstname: submission.firstName,
         surname: submission.lastName,
         email: submission.email,
         companyid: String(companyIds[submission.location]),
         phonecell: submission.phone,
-        notes: inquiryNote(submission.inquiryType, audit),
+        ...(details ? {
+          dob: details.dateOfBirth,
+          addressstreet: details.address.street,
+          addresscity: details.address.city,
+          addressareacode: details.address.zip,
+        } : {}),
+        notes: inquiryNote(submission.inquiryType, audit, details),
       });
       if (!Number.isInteger(result.memberid) || result.memberid < 1 || typeof result.token !== "string" || result.token.length < 8) {
         throw new Error("GymMaster prospect creation is unavailable");
@@ -252,6 +359,14 @@ function createStaffSupportClient(options = {}) {
             phone: submission.phone,
             location: submission.location,
             smsConsent: submission.smsConsent,
+            ...(submission.freeWeekDetails ? {
+              startDay: submission.freeWeekDetails.startDay,
+              dateOfBirth: submission.freeWeekDetails.dateOfBirth,
+              addressStreet: submission.freeWeekDetails.address.street,
+              addressCity: submission.freeWeekDetails.address.city,
+              addressState: submission.freeWeekDetails.address.state,
+              addressZip: submission.freeWeekDetails.address.zip,
+            } : {}),
           }),
           redirect: "error",
           signal: controller.signal,
@@ -271,11 +386,13 @@ function createStaffSupportClient(options = {}) {
 function createProspectCallbackHandler(options = {}) {
   const client = options.client;
   const supportClient = options.supportClient;
+  const requireFreeWeekDetails = options.requireFreeWeekDetails === true;
   if (!client || typeof client.classify !== "function" || typeof client.create !== "function"
     || !supportClient || typeof supportClient.send !== "function") throw new Error("Prospect callback requires provider clients");
   return async function submitProspectCallback(req, res) {
-    const submission = normalizeSubmission(req && req.body);
-    if (!submission) return res.status(400).json({ error: "Enter a valid name, email, phone number, location, and consent." });
+    const result = normalizeSubmissionResult(req && req.body, { requireFreeWeekDetails, now: typeof options.now === "function" ? options.now() : undefined });
+    if (!result.submission) return res.status(400).json({ error: result.error });
+    const submission = result.submission;
     try {
       const classification = await client.classify(submission);
       if (classification === "new_contact") {
@@ -305,12 +422,14 @@ module.exports = {
   DEFAULT_TIMEOUT_MILLISECONDS,
   COMMUNICATION_PREFERENCE_PATH,
   MEMBER_EXISTS_PATH,
+  FREE_WEEK_REQUIRE_DETAILS_FLAG,
   PROSPECT_CALLBACK_FLAG,
   PROSPECT_PATH,
   SMS_CHECKBOX_WORDING_VERSION,
   createGymMasterProspectClient,
   createProspectCallbackHandler,
   createStaffSupportClient,
+  denverToday,
   enabled,
   multipartBody,
   normalizeEmail,
@@ -320,4 +439,6 @@ module.exports = {
   normalizePhone,
   normalizeIpAddress,
   normalizeSubmission,
+  normalizeSubmissionResult,
+  parseFreeWeekDetails,
 };

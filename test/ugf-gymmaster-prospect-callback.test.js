@@ -284,3 +284,151 @@ test("invalid, bot, cross-origin, and provider-failed requests are rejected or c
   }, "https://evil.example");
   assert.equal(crossOrigin.response.headers.get("access-control-allow-origin"), null);
 });
+
+// ---- Free-week details (start day, date of birth, home address) ----
+
+const { parseFreeWeekDetails, normalizeSubmissionResult } = require("../src/goals-coach/ugf-gymmaster-prospect-callback");
+
+const NOW = new Date("2026-12-07T18:00:00Z"); // Dec 7, 2026 11:00 AM America/Denver
+const FREE_WEEK_BASE = {
+  firstName: "Ana", lastName: "Smith", email: "ana@example.com", phone: "6055550123",
+  location: "rapid_valley", inquiryType: "free_week_trial", consent: true, smsConsent: false, website: "",
+};
+const FREE_WEEK_DETAILS = {
+  startDay: "2026-12-07", dateOfBirth: "2000-12-07",
+  addressStreet: "3064 Covington St Ste 102", addressCity: "Rapid City", addressState: "sd", addressZip: "57703",
+};
+
+test("free-week details validate start day, 18+ date of birth and address", () => {
+  const ok = parseFreeWeekDetails({ ...FREE_WEEK_DETAILS }, "free_week_trial", { requireFreeWeekDetails: true, now: NOW });
+  assert.deepEqual(ok.details, {
+    startDay: "2026-12-07", dateOfBirth: "2000-12-07",
+    address: { street: "3064 Covington St Ste 102", city: "Rapid City", state: "SD", zip: "57703" },
+  });
+  const noState = parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, addressState: "", addressZip: "57703-1234" }, "free_week_trial", { requireFreeWeekDetails: true, now: NOW });
+  assert.equal(noState.details.address.state, ""); assert.equal(noState.details.address.zip, "57703-1234");
+  // Denver "today" is Dec 6 at 8 PM MST even though UTC has already rolled to Dec 7.
+  const lateEvening = new Date("2026-12-07T03:00:00Z");
+  assert.ok(parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, startDay: "2026-12-06" }, "free_week_trial", { requireFreeWeekDetails: true, now: lateEvening }).details);
+  const bad = (override) => parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, ...override }, "free_week_trial", { requireFreeWeekDetails: true, now: NOW });
+  assert.ok(bad({ startDay: "2026-12-06" }).error, "past start day");
+  assert.ok(bad({ startDay: "2027-06-01" }).error, "start day too far out");
+  assert.ok(bad({ startDay: "2026-02-30" }).error, "impossible date");
+  assert.ok(bad({ startDay: "12/07/2026" }).error, "not ISO");
+  assert.match(bad({ dateOfBirth: "2008-12-08" }).error, /18 or older/, "turns 18 tomorrow");
+  assert.ok(!bad({ dateOfBirth: "2008-12-07" }).error, "turns 18 today");
+  assert.ok(bad({ dateOfBirth: "2027-01-01" }).error, "future DOB");
+  assert.ok(bad({ dateOfBirth: "1850-01-01" }).error, "implausible DOB");
+  assert.ok(bad({ addressStreet: "" }).error); assert.ok(bad({ addressCity: "" }).error); assert.ok(bad({ addressZip: "5770" }).error);
+  assert.ok(bad({ addressState: "South Dakota" }).error);
+  assert.ok(bad({ addressStreet: "1 Main\nBcc: x@y.z" }).error, "newline injection");
+  assert.ok(bad({ addressStreet: "<script>" }).error);
+  // Feb 29 edge: on Feb 29, 2028 someone born Mar 1, 2010 is still 17.
+  const leap = new Date("2028-02-29T18:00:00Z");
+  assert.match(parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, startDay: "2028-02-29", dateOfBirth: "2010-03-01" }, "free_week_trial", { requireFreeWeekDetails: true, now: leap }).error, /18 or older/);
+});
+
+test("free-week details are optional until the require flag is on, and never accepted for other topics", () => {
+  const blank = { startDay: "", dateOfBirth: "", addressStreet: "", addressCity: "", addressState: "", addressZip: "" };
+  assert.equal(parseFreeWeekDetails({}, "free_week_trial", { now: NOW }).details, null);
+  assert.equal(parseFreeWeekDetails(blank, "free_week_trial", { now: NOW }).details, null);
+  const accepted = parseFreeWeekDetails({ ...FREE_WEEK_DETAILS, addressState: "   " }, "free_week_trial", { now: NOW });
+  assert.equal(accepted.error, undefined);
+  assert.equal(accepted.details.address.state, "");
+  assert.equal(accepted.details.dateOfBirth, "2000-12-07");
+  assert.ok(parseFreeWeekDetails({}, "free_week_trial", { requireFreeWeekDetails: true, now: NOW }).error);
+  assert.ok(parseFreeWeekDetails(blank, "free_week_trial", { requireFreeWeekDetails: true, now: NOW }).error);
+  assert.ok(parseFreeWeekDetails({ startDay: "2026-12-07" }, "free_week_trial", { now: NOW }).error, "partial details are rejected");
+  assert.ok(parseFreeWeekDetails({ ...FREE_WEEK_DETAILS }, "price_match", { now: NOW }).error);
+  assert.equal(parseFreeWeekDetails({}, "price_match", { requireFreeWeekDetails: true, now: NOW }).details, null);
+  const result = normalizeSubmissionResult({ ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS }, { requireFreeWeekDetails: true, now: NOW });
+  assert.equal(result.submission.freeWeekDetails.startDay, "2026-12-07");
+  assert.equal(normalizeSubmissionResult({ ...FREE_WEEK_BASE }, { now: NOW }).submission.freeWeekDetails, undefined);
+  assert.equal(normalizeSubmissionResult({ ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS }, { now: NOW }).submission.freeWeekDetails.address.zip, "57703");
+});
+
+test("free-week prospect saves DOB and address on GymMaster and puts every answer in the enquiry note", async (t) => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const call = { url: new URL(url), options, text: options.body ? options.body.toString("utf8") : "" };
+    calls.push(call);
+    if (call.url.pathname === "/portal/api/v2/member/exists") return { status: 200, async json() { return { result: "Member not found" }; } };
+    if (call.url.pathname === "/portal/api/v1/prospect/create") return { status: 200, async json() { return { result: "created", token: "private-token", memberid: 9190 }; } };
+    return { status: 200, async json() { return { result: "updated" }; } };
+  };
+  const client = createGymMasterProspectClient({ baseUrl: "https://ugf.gymmasteronline.com/portal/api/v1/", apiKey: API_KEY, companyIds: { black_hawk: 1, rapid_valley: 2 }, fetchImpl });
+  const app = express(); app.set("trust proxy", 1); app.use(express.json({ limit: "2kb" }));
+  app.post("/public/help/prospect", createProspectCallbackHandler({
+    client, requireFreeWeekDetails: true, now: () => NOW,
+    supportClient: { async send() { throw new Error("new free-week contacts are emailed by GymMaster, not WordPress"); } },
+  }));
+  const running = await startApp(app); t.after(() => running.close());
+  const missing = await submit(running.url, { ...FREE_WEEK_BASE });
+  assert.equal(missing.response.status, 400); assert.equal(calls.length, 0);
+  const minor = await submit(running.url, { ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS, dateOfBirth: "2012-01-01" });
+  assert.equal(minor.response.status, 400); assert.match(minor.body.error, /18 or older/); assert.equal(calls.length, 0);
+  const result = await submit(running.url, { ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS });
+  assert.equal(result.response.status, 201);
+  const prospect = calls.find((call) => call.url.pathname === "/portal/api/v1/prospect/create").text;
+  for (const [name, value] of [["dob", "2000-12-07"], ["addressstreet", "3064 Covington St Ste 102"], ["addresscity", "Rapid City"], ["addressareacode", "57703"]]) {
+    assert.equal(prospect.includes(`name="${name}"\r\n\r\n${value}\r\n`), true, name);
+  }
+  assert.match(prospect, /Preferred start day: 2026-12-07\nDate of birth: 2000-12-07\nHome address: 3064 Covington St Ste 102, Rapid City, SD 57703\n/);
+  assert.equal(prospect.includes(API_KEY), false);
+});
+
+test("free-week follow-up email payload carries the new answers when the contact is not a confirmed new contact", async (t) => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const call = { url: new URL(url), options, text: options.body ? options.body.toString("utf8") : "" };
+    calls.push(call);
+    if (call.url.pathname === "/portal/api/v2/member/exists") throw new Error("GymMaster down"); // classification "unknown"
+    if (call.url.pathname === "/wp-json/ugf/v1/help-followup") return { status: 200, async json() { return { ok: true }; } };
+    throw new Error("prospect creation must not run");
+  };
+  const { app } = await application(fetchImpl, configuration({ UGF_FREE_WEEK_REQUIRE_DETAILS: "true" }));
+  const running = await startApp(app); t.after(() => running.close());
+  const bad = await submit(running.url, { ...FREE_WEEK_BASE });
+  assert.equal(bad.response.status, 400);
+  const startDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Denver" }).format(new Date());
+  const result = await submit(running.url, { ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS, startDay });
+  assert.equal(result.response.status, 201);
+  const payload = JSON.parse(calls.find((call) => call.url.pathname === "/wp-json/ugf/v1/help-followup").text);
+  assert.equal(payload.recipient, "staff@ugf.club");
+  assert.equal(payload.topic, "Free-week trial"); assert.equal(payload.staffLabel, "Possible member");
+  assert.deepEqual(Object.fromEntries(["startDay", "dateOfBirth", "addressStreet", "addressCity", "addressState", "addressZip"].map((key) => [key, payload[key]])), {
+    startDay, dateOfBirth: "2000-12-07", addressStreet: "3064 Covington St Ste 102", addressCity: "Rapid City", addressState: "SD", addressZip: "57703",
+  });
+});
+
+test("require flag defaults off so the form can be deployed before the website change", async (t) => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const call = { url: new URL(url), options, text: options.body ? options.body.toString("utf8") : "" };
+    calls.push(call);
+    const pathname = call.url.pathname;
+    if (pathname === "/portal/api/v2/member/exists") return { status: 200, async json() { return { result: "Member not found" }; } };
+    if (pathname === "/portal/api/v1/prospect/create") return { status: 200, async json() { return { token: "private-token", memberid: 9191 }; } };
+    return { status: 200, async json() { return { result: "updated" }; } };
+  };
+  const { app } = await application(fetchImpl);
+  const running = await startApp(app); t.after(() => running.close());
+  const legacy = await submit(running.url, { ...FREE_WEEK_BASE });
+  assert.equal(legacy.response.status, 201);
+  const startDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Denver" }).format(new Date());
+  const accepted = await submit(running.url, { ...FREE_WEEK_BASE, ...FREE_WEEK_DETAILS, startDay });
+  assert.equal(accepted.response.status, 201);
+  const prospects = calls.filter((call) => call.url.pathname === "/portal/api/v1/prospect/create");
+  assert.equal(prospects.length, 2);
+  assert.equal(prospects[0].text.includes("name=\"dob\""), false);
+  assert.equal(prospects[0].text.includes("Preferred start day:"), false);
+  assert.equal(prospects[1].text.includes(`name="dob"\r\n\r\n2000-12-07\r\n`), true);
+  assert.equal(prospects[1].text.includes("name=\"addressstreet\"\r\n\r\n3064 Covington St Ste 102\r\n"), true);
+  assert.equal(prospects[1].text.includes("name=\"addresscity\"\r\n\r\nRapid City\r\n"), true);
+  assert.equal(prospects[1].text.includes("name=\"addressareacode\"\r\n\r\n57703\r\n"), true);
+  assert.match(prospects[1].text, new RegExp(`Preferred start day: ${startDay}\\nDate of birth: 2000-12-07\\nHome address: 3064 Covington St Ste 102, Rapid City, SD 57703\\n`));
+  const misnamed = await application(fetchImpl, configuration({ UGF_FREE_WEEK_REQUIRE_DETAILS: "TRUE" }));
+  const misnamedRunning = await startApp(misnamed.app); t.after(() => misnamedRunning.close());
+  const stillOptional = await submit(misnamedRunning.url, { ...FREE_WEEK_BASE });
+  assert.equal(stillOptional.response.status, 201);
+});
